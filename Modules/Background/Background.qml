@@ -101,6 +101,9 @@ Variants {
       WlrLayershell.exclusionMode: ExclusionMode.Ignore
       WlrLayershell.namespace: "noctalia-wallpaper-" + (screen?.name || "unknown")
 
+      // Empty input mask: wallpaper is visual-only, clicks pass through to compositor
+      mask: Region {}
+
       anchors {
         bottom: true
         top: true

@@ -1,0 +1,10 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = noctalia-shell
+
+[Action]
+Description = Re-applying noctalia-shell dev symlinks...
+When = PostTransaction
+Exec = /home/deontae/projects/noctalia-shell/install-dev.sh
