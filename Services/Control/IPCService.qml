@@ -1,3 +1,5 @@
+pragma Singleton
+
 import QtQuick
 import Quickshell
 import Quickshell.Io
@@ -16,37 +18,151 @@ import qs.Services.System
 import qs.Services.Theming
 import qs.Services.UI
 
-Item {
+Singleton {
   id: root
 
-  // Screen detector passed from shell.qml
-  required property CurrentScreenDetector screenDetector
+  // Screen detector, set via init()
+  property var screenDetector: null
+
+  // Window tags: maps tag name -> stable window ID
+  property var windowTags: ({})
+
+  // Track the last focused window ID (for tagging after rofi steals focus)
+  property string lastFocusedWindowId: ""
+  property string lastFocusedAppId: ""
+  property string lastFocusedTitle: ""
+
+  Connections {
+    target: CompositorService
+    function onActiveWindowChanged() {
+      const backend = CompositorService.backend;
+      const idx = CompositorService.focusedWindowIndex;
+      if (backend && idx >= 0 && idx < backend.windows.length) {
+        const win = backend.windows[idx];
+        if (win.id) {
+          root.lastFocusedWindowId = win.id;
+          root.lastFocusedAppId = win.appId;
+          root.lastFocusedTitle = win.title;
+        }
+      }
+    }
+  }
+
+  function init(detector) {
+    root.screenDetector = detector;
+    Logger.i("IPCService", "Service started");
+  }
 
   IpcHandler {
     target: "bar"
     function toggle() {
-      BarService.isVisible = !BarService.isVisible;
+      BarService.toggleVisibility();
     }
-    function hide() {
-      BarService.isVisible = false;
+    function hideBar() {
+      BarService.hide();
     }
-    function show() {
-      BarService.isVisible = true;
+    function showBar() {
+      BarService.show();
     }
+    function setDisplayMode(mode: string, screen: string) {
+      if (mode === "always_visible" || mode === "non_exclusive" || mode === "auto_hide") {
+        if (!screen || screen === "all") {
+          Settings.data.bar.displayMode = mode;
+        } else {
+          Settings.setScreenOverride(screen, "displayMode", mode);
+        }
+      }
+    }
+    function setPosition(position: string, screen: string) {
+      var valid = position === "top" || position === "bottom" || position === "left" || position === "right";
+      if (!valid) {
+        Logger.w("IPC", "Invalid bar position: " + position + ". Valid: top, bottom, left, right");
+        return;
+      }
+      if (!screen || screen === "all") {
+        Settings.data.bar.position = position;
+      } else {
+        Settings.setScreenOverride(screen, "position", position);
+      }
+    }
+  }
+
+  // Settings IPC helpers (outside IpcHandler to avoid QVariant IPC warnings)
+  readonly property var _settingsTabMap: ({
+                                            "about": SettingsPanel.Tab.About,
+                                            "audio": SettingsPanel.Tab.Audio,
+                                            "bar": SettingsPanel.Tab.Bar,
+                                            "colorscheme": SettingsPanel.Tab.ColorScheme,
+                                            "lockscreen": SettingsPanel.Tab.LockScreen,
+                                            "controlcenter": SettingsPanel.Tab.ControlCenter,
+                                            "desktopwidgets": SettingsPanel.Tab.DesktopWidgets,
+                                            "osd": SettingsPanel.Tab.OSD,
+                                            "display": SettingsPanel.Tab.Display,
+                                            "dock": SettingsPanel.Tab.Dock,
+                                            "general": SettingsPanel.Tab.General,
+                                            "hooks": SettingsPanel.Tab.Hooks,
+                                            "launcher": SettingsPanel.Tab.Launcher,
+                                            "location": SettingsPanel.Tab.Location,
+                                            "connections": SettingsPanel.Tab.Connections,
+                                            "notifications": SettingsPanel.Tab.Notifications,
+                                            "plugins": SettingsPanel.Tab.Plugins,
+                                            "sessionmenu": SettingsPanel.Tab.SessionMenu,
+                                            "systemmonitor": SettingsPanel.Tab.SystemMonitor,
+                                            "userinterface": SettingsPanel.Tab.UserInterface,
+                                            "wallpaper": SettingsPanel.Tab.Wallpaper
+                                          })
+
+  function _parseSettingsTabArg(tabArg) {
+    var parts = tabArg.split("/");
+    var tabId = _resolveSettingsTab(parts[0]);
+    var subTabId = parts.length > 1 ? parseInt(parts[1]) : -1;
+    return {
+      "tab": tabId,
+      "subTab": isNaN(subTabId) ? -1 : subTabId
+    };
+  }
+
+  function _resolveSettingsTab(tabName) {
+    if (!tabName)
+      return SettingsPanel.Tab.General;
+    var key = tabName.toLowerCase().replace(/[-_]/g, "");
+    if (key in _settingsTabMap)
+      return _settingsTabMap[key];
+    Logger.w("IPC", "Unknown settings tab: " + tabName);
+    return SettingsPanel.Tab.General;
+  }
+
+  function _settingsToggle(tabId, subTabId) {
+    root.screenDetector.withCurrentScreen(screen => {
+                                            SettingsPanelService.toggle(tabId, subTabId, screen);
+                                          });
+  }
+
+  function _settingsOpen(tabId, subTabId) {
+    root.screenDetector.withCurrentScreen(screen => {
+                                            SettingsPanelService.openToTab(tabId, subTabId, screen);
+                                          });
   }
 
   IpcHandler {
     target: "settings"
+
     function toggle() {
-      if (Settings.data.ui.settingsPanelMode === "window") {
-        SettingsPanelService.toggleWindow(SettingsPanel.Tab.General);
-      } else {
-        root.screenDetector.withCurrentScreen(screen => {
-                                                var settingsPanel = PanelService.getPanel("settingsPanel", screen);
-                                                settingsPanel.requestedTab = SettingsPanel.Tab.General;
-                                                settingsPanel?.toggle();
-                                              });
-      }
+      root._settingsToggle(SettingsPanel.Tab.General, -1);
+    }
+
+    function toggleTab(tab: string) {
+      var parsed = root._parseSettingsTabArg(tab);
+      root._settingsToggle(parsed.tab, parsed.subTab);
+    }
+
+    function open() {
+      root._settingsOpen(SettingsPanel.Tab.General, -1);
+    }
+
+    function openTab(tab: string) {
+      var parsed = root._parseSettingsTabArg(tab);
+      root._settingsOpen(parsed.tab, parsed.subTab);
     }
   }
 
@@ -120,123 +236,90 @@ Item {
     target: "launcher"
     function toggle() {
       root.screenDetector.withCurrentScreen(screen => {
-                                              var launcherPanel = PanelService.getPanel("launcherPanel", screen);
-                                              if (!launcherPanel)
-                                              return;
-                                              var searchText = launcherPanel.searchText || "";
+                                              var searchText = PanelService.getLauncherSearchText(screen);
                                               var isInAppMode = !searchText.startsWith(">");
-                                              if (!launcherPanel.isPanelOpen) {
+                                              if (!PanelService.isLauncherOpen(screen)) {
                                                 // Closed -> open in app mode
-                                                launcherPanel.open();
-                                                launcherPanel.setSearchText("");
+                                                PanelService.openLauncherWithSearch(screen, "");
                                               } else if (isInAppMode) {
                                                 // Already in app mode -> close
-                                                launcherPanel.close();
+                                                PanelService.closeLauncher(screen);
                                               } else {
                                                 // In another mode -> switch to app mode
-                                                launcherPanel.setSearchText("");
+                                                PanelService.setLauncherSearchText(screen, "");
                                               }
-                                            });
+                                            }, Settings.data.appLauncher.overviewLayer);
     }
     function clipboard() {
       root.screenDetector.withCurrentScreen(screen => {
-                                              var launcherPanel = PanelService.getPanel("launcherPanel", screen);
-                                              if (!launcherPanel)
-                                              return;
-                                              var searchText = launcherPanel.searchText || "";
+                                              var searchText = PanelService.getLauncherSearchText(screen);
                                               var isInClipMode = searchText.startsWith(">clip");
-                                              if (!launcherPanel.isPanelOpen) {
+                                              if (!PanelService.isLauncherOpen(screen)) {
                                                 // Closed -> open in clipboard mode
-                                                launcherPanel.open();
-                                                launcherPanel.setSearchText(">clip ");
+                                                PanelService.openLauncherWithSearch(screen, ">clip ");
                                               } else if (isInClipMode) {
                                                 // Already in clipboard mode -> close
-                                                launcherPanel.close();
+                                                PanelService.closeLauncher(screen);
                                               } else {
                                                 // In another mode -> switch to clipboard mode
-                                                launcherPanel.setSearchText(">clip ");
+                                                PanelService.setLauncherSearchText(screen, ">clip ");
                                               }
-                                            });
+                                            }, Settings.data.appLauncher.overviewLayer);
     }
     function command() {
       root.screenDetector.withCurrentScreen(screen => {
-                                              var launcherPanel = PanelService.getPanel("launcherPanel", screen);
-                                              if (!launcherPanel)
-                                              return;
-                                              var searchText = launcherPanel.searchText || "";
-                                              var isInClipMode = searchText.startsWith(">cmd");
-                                              if (!launcherPanel.isPanelOpen) {
-                                                // Closed -> open in clipboard mode
-                                                launcherPanel.open();
-                                                launcherPanel.setSearchText(">cmd ");
-                                              } else if (isInClipMode) {
-                                                // Already in clipboard mode -> close
-                                                launcherPanel.close();
+                                              var searchText = PanelService.getLauncherSearchText(screen);
+                                              var isInCmdMode = searchText.startsWith(">cmd");
+                                              if (!PanelService.isLauncherOpen(screen)) {
+                                                PanelService.openLauncherWithSearch(screen, ">cmd ");
+                                              } else if (isInCmdMode) {
+                                                PanelService.closeLauncher(screen);
                                               } else {
-                                                // In another mode -> switch to clipboard mode
-                                                launcherPanel.setSearchText(">cmd ");
+                                                PanelService.setLauncherSearchText(screen, ">cmd ");
                                               }
-                                            });
+                                            }, Settings.data.appLauncher.overviewLayer);
     }
     function emoji() {
       root.screenDetector.withCurrentScreen(screen => {
-                                              var launcherPanel = PanelService.getPanel("launcherPanel", screen);
-                                              if (!launcherPanel)
-                                              return;
-                                              var searchText = launcherPanel.searchText || "";
+                                              var searchText = PanelService.getLauncherSearchText(screen);
                                               var isInEmojiMode = searchText.startsWith(">emoji");
-                                              if (!launcherPanel.isPanelOpen) {
+                                              if (!PanelService.isLauncherOpen(screen)) {
                                                 // Closed -> open in emoji mode
-                                                launcherPanel.open();
-                                                launcherPanel.setSearchText(">emoji ");
+                                                PanelService.openLauncherWithSearch(screen, ">emoji ");
                                               } else if (isInEmojiMode) {
                                                 // Already in emoji mode -> close
-                                                launcherPanel.close();
+                                                PanelService.closeLauncher(screen);
                                               } else {
                                                 // In another mode -> switch to emoji mode
-                                                launcherPanel.setSearchText(">emoji ");
+                                                PanelService.setLauncherSearchText(screen, ">emoji ");
                                               }
-                                            });
+                                            }, Settings.data.appLauncher.overviewLayer);
     }
     function windows() {
       root.screenDetector.withCurrentScreen(screen => {
-                                              var launcherPanel = PanelService.getPanel("launcherPanel", screen);
-                                              if (!launcherPanel)
-                                              return;
-                                              var searchText = launcherPanel.searchText || "";
+                                              var searchText = PanelService.getLauncherSearchText(screen);
                                               var isInWindowsMode = searchText.startsWith(">win");
-                                              if (!launcherPanel.isPanelOpen) {
-                                                // Closed -> open in windows mode
-                                                launcherPanel.open();
-                                                launcherPanel.setSearchText(">win ");
+                                              if (!PanelService.isLauncherOpen(screen)) {
+                                                PanelService.openLauncherWithSearch(screen, ">win ");
                                               } else if (isInWindowsMode) {
-                                                // Already in windows mode -> close
-                                                launcherPanel.close();
+                                                PanelService.closeLauncher(screen);
                                               } else {
-                                                // In another mode -> switch to windows mode
-                                                launcherPanel.setSearchText(">win ");
+                                                PanelService.setLauncherSearchText(screen, ">win ");
                                               }
-                                            });
+                                            }, Settings.data.appLauncher.overviewLayer);
     }
     function settings() {
       root.screenDetector.withCurrentScreen(screen => {
-                                              var launcherPanel = PanelService.getPanel("launcherPanel", screen);
-                                              if (!launcherPanel)
-                                              return;
-                                              var searchText = launcherPanel.searchText || "";
+                                              var searchText = PanelService.getLauncherSearchText(screen);
                                               var isInSettingsMode = searchText.startsWith(">settings");
-                                              if (!launcherPanel.isPanelOpen) {
-                                                // Closed -> open in settings mode
-                                                launcherPanel.open();
-                                                launcherPanel.setSearchText(">settings ");
+                                              if (!PanelService.isLauncherOpen(screen)) {
+                                                PanelService.openLauncherWithSearch(screen, ">settings ");
                                               } else if (isInSettingsMode) {
-                                                // Already in settings mode -> close
-                                                launcherPanel.close();
+                                                PanelService.closeLauncher(screen);
                                               } else {
-                                                // In another mode -> switch to settings mode
-                                                launcherPanel.setSearchText(">settings ");
+                                                PanelService.setLauncherSearchText(screen, ">settings ");
                                               }
-                                            });
+                                            }, Settings.data.appLauncher.overviewLayer);
     }
   }
 
@@ -314,6 +397,21 @@ Item {
     target: "colorScheme"
     function set(schemeName: string) {
       ColorSchemeService.setPredefinedScheme(schemeName);
+    }
+    function setGenerationMethod(method: string) {
+      var valid = false;
+      for (var i = 0; i < TemplateProcessor.schemeTypes.length; i++) {
+        if (TemplateProcessor.schemeTypes[i].key === method) {
+          valid = true;
+          break;
+        }
+      }
+
+      if (valid) {
+        Settings.data.colorSchemes.generationMethod = method;
+      } else {
+        Logger.w("IPC", "Invalid generation method received: " + method);
+      }
     }
   }
 
@@ -652,6 +750,119 @@ Item {
                                               var panel = PanelService.getPanel("systemStatsPanel", screen);
                                               panel?.toggle(null, "SystemMonitor");
                                             });
+    }
+  }
+
+  IpcHandler {
+    target: "windowTag"
+
+    function set(tag: string) {
+      let windowId = "";
+      let appId = "";
+      let title = "";
+
+      const backend = CompositorService.backend;
+      const focusedIdx = CompositorService.focusedWindowIndex;
+
+      if (backend && focusedIdx >= 0 && focusedIdx < backend.windows.length) {
+        const win = backend.windows[focusedIdx];
+        if (win.id) {
+          windowId = win.id;
+          appId = win.appId;
+          title = win.title;
+        }
+      }
+
+      if (!windowId && root.lastFocusedWindowId) {
+        windowId = root.lastFocusedWindowId;
+        appId = root.lastFocusedAppId;
+        title = root.lastFocusedTitle;
+      }
+
+      if (!windowId) {
+        ToastService.showWarning("Window Tag", "No focused window", 2000);
+        return;
+      }
+      root.windowTags[tag] = windowId;
+      root.windowTagsChanged();
+      const appName = CompositorService.getCleanAppName(appId, title);
+      ToastService.showNotice("Window Tag", "Tagged " + appName + " as [" + tag + "]", "", 2000);
+    }
+
+    function go(tag: string) {
+      const windowId = root.windowTags[tag];
+      if (!windowId) {
+        ToastService.showWarning("Window Tag", "No window tagged [" + tag + "]", 2000);
+        return;
+      }
+      const backend = CompositorService.backend;
+      if (!backend) return;
+      for (let i = 0; i < backend.windows.length; i++) {
+        if (backend.windows[i].id === windowId) {
+          backend.focusWindow(backend.windows[i]);
+          return;
+        }
+      }
+      delete root.windowTags[tag];
+      root.windowTagsChanged();
+      ToastService.showWarning("Window Tag", "Window [" + tag + "] no longer exists", 2000);
+    }
+
+    function remove(tag: string) {
+      if (root.windowTags[tag]) {
+        delete root.windowTags[tag];
+        root.windowTagsChanged();
+        ToastService.showNotice("Window Tag", "Removed tag [" + tag + "]", "", 2000);
+      }
+    }
+
+    function list(): string {
+      const result = [];
+      const backend = CompositorService.backend;
+      for (const tag in root.windowTags) {
+        const windowId = root.windowTags[tag];
+        let appId = "";
+        let title = "";
+        let alive = false;
+        if (backend) {
+          for (let i = 0; i < backend.windows.length; i++) {
+            if (backend.windows[i].id === windowId) {
+              appId = backend.windows[i].appId;
+              title = backend.windows[i].title;
+              alive = true;
+              break;
+            }
+          }
+        }
+        result.push({ tag: tag, appId: appId, title: title, alive: alive });
+      }
+      return JSON.stringify(result);
+    }
+
+    function clear() {
+      root.windowTags = {};
+      ToastService.showNotice("Window Tag", "All tags cleared", "", 2000);
+    }
+  }
+
+  // Auto-prune window tags when windows close
+  Connections {
+    target: CompositorService
+    function onWindowListChanged() {
+      const backend = CompositorService.backend;
+      if (!backend) return;
+      const liveIds = new Set();
+      for (let i = 0; i < backend.windows.length; i++) {
+        liveIds.add(backend.windows[i].id);
+      }
+      let pruned = false;
+      for (const tag in root.windowTags) {
+        if (!liveIds.has(root.windowTags[tag])) {
+          delete root.windowTags[tag];
+          pruned = true;
+        }
+      }
+      if (pruned) root.windowTagsChanged();
     }
   }
 
