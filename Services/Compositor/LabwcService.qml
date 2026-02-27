@@ -12,6 +12,10 @@ Item {
   property int focusedWindowIndex: -1
   property var trackedToplevels: ({})
 
+  // Stable ID generation for toplevels (labwc doesn't expose toplevel.address)
+  property var toplevelIdMap: new Map()
+  property int toplevelIdCounter: 0
+
   // LabWC typically has global workspaces (shared across all outputs)
   property bool globalWorkspaces: true
 
@@ -184,7 +188,7 @@ Item {
   }
 
   function connectToToplevel(toplevel) {
-    if (!toplevel || !toplevel.address)
+    if (!toplevel)
       return;
 
     toplevel.activatedChanged.connect(() => {
@@ -201,10 +205,20 @@ Item {
     activeWindowChanged();
   }
 
+  function getOrCreateToplevelId(toplevel) {
+    if (toplevelIdMap.has(toplevel)) {
+      return toplevelIdMap.get(toplevel);
+    }
+    const newId = "win-" + (toplevelIdCounter++);
+    toplevelIdMap.set(toplevel, newId);
+    return newId;
+  }
+
   function updateWindows() {
     const newWindows = [];
     const toplevels = ToplevelManager.toplevels?.values || [];
     const newTracked = {};
+    const liveToplevelSet = new Set();
 
     let focusedIdx = -1;
     let idx = 0;
@@ -213,16 +227,16 @@ Item {
       if (!toplevel)
         continue;
 
-      const addr = toplevel.address || "";
-      if (addr && !trackedToplevels[addr]) {
+      const windowId = getOrCreateToplevelId(toplevel);
+      liveToplevelSet.add(toplevel);
+
+      if (!trackedToplevels[windowId]) {
         connectToToplevel(toplevel);
       }
-      if (addr) {
-        newTracked[addr] = true;
-      }
+      newTracked[windowId] = true;
 
       newWindows.push({
-                        "id": addr,
+                        "id": windowId,
                         "appId": toplevel.appId || "",
                         "title": toplevel.title || "",
                         "workspaceId": activeWorkspaceOid > 0 ? activeWorkspaceOid : 1,
@@ -234,6 +248,13 @@ Item {
         focusedIdx = idx;
       }
       idx++;
+    }
+
+    // Prune closed toplevels from the ID map
+    for (const [tl, _id] of toplevelIdMap) {
+      if (!liveToplevelSet.has(tl)) {
+        toplevelIdMap.delete(tl);
+      }
     }
 
     trackedToplevels = newTracked;
