@@ -16,3 +16,5 @@ symlink_file() {
 }
 
 symlink_file "Modules/Background/Background.qml"
+symlink_file "Services/Control/IPCService.qml"
+symlink_file "Services/Compositor/LabwcService.qml"
